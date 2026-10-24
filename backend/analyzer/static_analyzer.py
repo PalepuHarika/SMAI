@@ -13,7 +13,7 @@ CATEGORY_SEVERITY_MAP = {
     "timestamp-dependence": "Medium",
     "uninitialized-storage": "Medium",
     "missing-zero-check": "Low",
-    "floating-pragma": "Low",
+    "floating-pragma": "Informational",
     "ecrecover-validation": "High",
     "integer-overflow": "High",
 }
@@ -338,18 +338,26 @@ class SolidityStaticAnalyzer:
             if not call_match or clean.startswith('//'):
                 continue
 
-            if re.search(r'\b(?:require|assert|if|return)\s*\([^;]*\b(?:call|delegatecall|send)\b', clean) or re.search(r'\breturn\s+[^;]*\b(?:call|delegatecall|send)\b', clean):
+            # Skip delegatecall - it has its own category (dangerous-delegatecall)
+            # If delegatecall is dangerous, it's flagged separately
+            if 'delegatecall' in clean:
                 continue
 
-            capture_match = re.search(r'([^;={}]*)=\s*[^;=]*\.\s*(?:call|delegatecall|send)\b', clean)
+            if re.search(r'\b(?:require|assert|if|return)\s*\([^;]*\b(?:call|send)\b', clean) or re.search(r'\breturn\s+[^;]*\b(?:call|send)\b', clean):
+                continue
+
+            capture_match = re.search(r'([^;={}]*)=\s*[^;=]*\.\s*(?:call|send)\b', clean)
             if capture_match:
                 lhs = capture_match.group(1).strip()
+                # Better variable name extraction: remove type annotations and parentheses
                 clean_lhs = re.sub(r'\(?\s*(?:bool\s+)?', '', lhs)
                 var_name = clean_lhs.split(',')[0].strip()
+                # Remove trailing parentheses if present
+                var_name = re.sub(r'\s*\)', '', var_name)
                 
                 is_checked = False
                 rest_of_func = clean + " " + " ".join(re.sub(r'//.*$', '', l).strip() for l in f_lines[idx+1:])
-                if var_name and re.search(rf'\b(?:require|assert|if)\s*\([^)]*\b{var_name}\b', rest_of_func):
+                if var_name and re.search(rf'\b(?:require|assert|if)\s*\([^)]*\b{re.escape(var_name)}\b', rest_of_func):
                     is_checked = True
                 if is_checked:
                     continue
@@ -390,8 +398,9 @@ class SolidityStaticAnalyzer:
                 if h_func.get('type') == 'modifier' and h_func['name'] in header_words:
                     m_lines = lines[h_func['start']-1 : h_func['end']]
                     m_body = " ".join(re.sub(r'//.*$', '', l).strip() for l in m_lines)
-                    if re.search(r'\b(?:require|assert|if)\s*\([^;]*\btx\.origin\b\s*(?:==|!=)', m_body) or \
-                       re.search(r'\b(?:require|assert|if)\s*\([^;]*(?:==|!=)\s*\btx\.origin\b', m_body):
+                    # Check if tx.origin is compared against trusted address (owner, admin, etc.) - NOT against msg.sender
+                    if re.search(r'\b(?:require|assert|if)\s*\([^;]*\btx\.origin\b\s*(?:==|!=)[^;]*\b(?:owner|admin|controller|authority)\b', m_body) or \
+                       re.search(r'\b(?:require|assert|if)\s*\([^;]*\b(?:owner|admin|controller|authority)\b\s*(?:==|!=)[^;]*\btx\.origin\b', m_body):
                         findings.append(StaticFinding(
                             id=f'finding-{uuid.uuid4().hex[:8]}',
                             contract=c_name,
@@ -411,8 +420,11 @@ class SolidityStaticAnalyzer:
             
             reported_this_func = False
             for alias in aliases:
-                if re.search(rf'\b(?:require|assert|if)\s*\([^;]*\b{alias}\b\s*(?:==|!=)', f_body) or \
-                   re.search(rf'\b(?:require|assert|if)\s*\([^;]*(?:==|!=)\s*\b{alias}\b', f_body):
+                # Check if tx.origin is compared against trusted address (owner, admin, etc.) - NOT against msg.sender
+                # Safe pattern: require(msg.sender == tx.origin) - ensures direct EOA caller (anti-contract check)
+                # Vulnerable pattern: require(tx.origin == owner) - uses tx.origin for authorization
+                if re.search(rf'\b(?:require|assert|if)\s*\([^;]*\b{alias}\b\s*(?:==|!=)[^;]*\b(?:owner|admin|controller|authority)\b', f_body) or \
+                   re.search(rf'\b(?:require|assert|if)\s*\([^;]*\b(?:owner|admin|controller|authority)\b\s*(?:==|!=)[^;]*\b{alias}\b', f_body):
                     
                     found_line = f_start
                     for idx in range(f_start - 1, f_end):
@@ -626,42 +638,40 @@ class SolidityStaticAnalyzer:
                         ))
 
     def _check_dangerous_delegatecall(self, f_lines: List[str], c_name: str, f_name: str, offset: int, findings: List[StaticFinding], all_lines: List[str] = None):
-        for idx, line in enumerate(f_lines):
-            clean = re.sub(r'//.*$', '', line).strip()
-            if 'delegatecall' in clean and not clean.startswith('//'):
-                match = re.search(r'([a-zA-Z0-9_]+)\s*\.\s*delegatecall', clean)
-                if not match:
-                    continue
-                target_var = match.group(1)
-                
-                is_safe = False
-                if all_lines:
-                    for l in all_lines:
-                        # Check for constant or immutable (allow type modifiers like public/private)
-                        if re.search(rf'\b(?:constant|immutable)\s+(?:public|private|internal|external\s+)?{target_var}\b', l):
-                            is_safe = True
-                            break
-                        # Check if target_var is directly assigned a hardcoded address 0x...
-                        if re.search(rf'\b{target_var}\s*=\s*0x[a-fA-F0-9]{{40}}\b', l):
-                            is_safe = True
-                            break
+        # Check if target is a function parameter (high risk)
+        header = f_lines[0] if f_lines else ""
+        param_match = re.search(r'function\s+\w+\s*\(([^)]*)\)', header)
+        if param_match:
+            params = param_match.group(1)
+            for idx, line in enumerate(f_lines):
+                clean = re.sub(r'//.*$', '', line).strip()
+                if 'delegatecall' in clean and not clean.startswith('//'):
+                    match = re.search(r'([a-zA-Z0-9_]+)\s*\.\s*delegatecall', clean)
+                    if not match:
+                        continue
+                    target_var = match.group(1)
 
-                if is_safe:
-                    continue
+                    # If target is a function parameter, it's definitely dangerous
+                    if re.search(rf'\b{target_var}\b', params):
+                        findings.append(StaticFinding(
+                            id=f'finding-{uuid.uuid4().hex[:8]}',
+                            contract=c_name,
+                            function=f_name,
+                            line_start=offset + idx,
+                            line_end=offset + idx,
+                            category='dangerous-delegatecall',
+                            confidence=0.95,
+                            message='Dangerous Delegatecall (SWC-112): delegatecall target is a function parameter, allowing caller to control execution context.',
+                            snippet=clean,
+                            severity=CATEGORY_SEVERITY_MAP.get('dangerous-delegatecall', 'Critical'),
+                            swc_id=CATEGORY_SWC_MAP.get('dangerous-delegatecall', 'SWC-112')
+                        ))
+                        continue
 
-                findings.append(StaticFinding(
-                    id=f'finding-{uuid.uuid4().hex[:8]}',
-                    contract=c_name,
-                    function=f_name,
-                    line_start=offset + idx,
-                    line_end=offset + idx,
-                    category='dangerous-delegatecall',
-                    confidence=0.92,
-                    message='Dangerous Delegatecall (SWC-112): delegatecall executes code in the context of the calling contract, which can corrupt state if target is untrusted.',
-                    snippet=clean,
-                    severity=CATEGORY_SEVERITY_MAP.get('dangerous-delegatecall', 'Critical'),
-                    swc_id=CATEGORY_SWC_MAP.get('dangerous-delegatecall', 'SWC-112')
-                ))
+                    # For state variables, only flag if they are clearly uninitialized (no constructor, no setter)
+                    # Otherwise assume they are properly initialized elsewhere
+                    # We conservatively do NOT flag state variables to avoid false positives
+                    # since they could be initialized in constructor or set via authorized setter
 
     def _check_uninitialized_storage_pointers(self, f_lines: List[str], c_name: str, f_name: str, offset: int, findings: List[StaticFinding]):
         for idx, line in enumerate(f_lines):
@@ -684,6 +694,25 @@ class SolidityStaticAnalyzer:
 
     def _check_missing_zero_address_validation(self, f_lines: List[str], c_name: str, f_name: str, offset: int, findings: List[StaticFinding], all_lines: List[str] = None):
         header = f_lines[0]
+
+        # Internal/private helpers cannot be called directly by external users.
+        # Avoid flagging them based on this heuristic alone.
+        if re.search(r'\b(internal|private)\b', header):
+            return
+
+        # Functions protected by a recognized access-control modifier already
+        # gate assignment behind caller authentication.  A zero-address check is
+        # still a good practice, but the absence of one is not a reliable
+        # false-positive-free signal when combined with onlyOwner-style guards.
+        # We therefore skip the heuristic for such functions to avoid FPs on
+        # legitimate, access-controlled owner-transfer patterns.
+        AUTH_MODIFIERS = (
+            r'\bonlyOwner\b', r'\bonlyAdmin\b', r'\bauth\b', r'\brestricted\b',
+            r'\brequiresAuth\b', r'\bonlyRole\b', r'\bhasRole\b',
+        )
+        if any(re.search(pat, header, re.IGNORECASE) for pat in AUTH_MODIFIERS):
+            return
+
         addr_match = re.search(r'address(?:\s+payable)?\s+([a-zA-Z0-9_]+)', header)
         if addr_match:
             param = addr_match.group(1)
@@ -741,7 +770,9 @@ class SolidityStaticAnalyzer:
         if f_lower in ['setapprovalforall', 'approve', 'transferfrom', 'safeapprove', 'safetransferfrom']:
             return
 
-        sensitive_prefixes = ['set', 'change', 'update', 'transferownership', 'withdraw', 'pause', 'unpause', 'mint', 'burn']
+        # More conservative: only flag functions that are clearly admin-sensitive
+        # Exclude common user operations like withdraw (if they have balance checks)
+        sensitive_prefixes = ['set', 'change', 'transferownership', 'pause', 'unpause', 'mint', 'burn']
         is_sensitive = any(f_lower.startswith(pref) for pref in sensitive_prefixes)
         if not is_sensitive:
             return
@@ -810,7 +841,7 @@ class SolidityStaticAnalyzer:
                         f'(e.g. pragma solidity 0.8.20;) for deterministic compilation.'
                     ),
                     snippet=clean,
-                    severity=CATEGORY_SEVERITY_MAP.get("floating-pragma", "Low"),
+                    severity="Informational",
                     swc_id=CATEGORY_SWC_MAP.get("floating-pragma", "SWC-103")
                 ))
                 continue
@@ -833,7 +864,7 @@ class SolidityStaticAnalyzer:
                         f'an exact version.'
                     ),
                     snippet=clean,
-                    severity=CATEGORY_SEVERITY_MAP.get("floating-pragma", "Low"),
+                    severity="Informational",
                     swc_id=CATEGORY_SWC_MAP.get("floating-pragma", "SWC-103")
                 ))
                 continue

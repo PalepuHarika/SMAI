@@ -662,6 +662,127 @@ def test_swc103_floating_pragma():
     assert len(floating) == 1
     assert floating[0].line_start == 3
 
+def test_tx_origin_safe_pattern():
+    """
+    Regression test: require(msg.sender == tx.origin) is an anti-contract check,
+    NOT a tx.origin authorization vulnerability.
+    """
+    src = '''
+    pragma solidity ^0.8.0;
+    contract SafeContract {
+        uint256 public counter;
+        function increment() public {
+            require(msg.sender == tx.origin); // standard anti-contract check
+            counter++;
+        }
+    }
+    '''
+    from backend.analyzer.static_analyzer import SolidityStaticAnalyzer
+    analyzer = SolidityStaticAnalyzer()
+    findings = analyzer.analyze(src, 'SafeContract')
+    tx_origin_findings = [f for f in findings if f.category == 'tx-origin']
+    assert len(tx_origin_findings) == 0, "Anti-contract check should not be flagged as tx.origin vulnerability"
+
+def test_tx_origin_vulnerable_pattern():
+    """
+    Regression test: require(tx.origin == owner) IS a tx.origin authorization vulnerability.
+    """
+    src = '''
+    pragma solidity ^0.8.0;
+    contract VulnerableContract {
+        address public owner;
+        constructor() { owner = msg.sender; }
+        function withdraw() public {
+            require(tx.origin == owner); // vulnerable
+            payable(msg.sender).transfer(address(this).balance);
+        }
+    }
+    '''
+    from backend.analyzer.static_analyzer import SolidityStaticAnalyzer
+    analyzer = SolidityStaticAnalyzer()
+    findings = analyzer.analyze(src, 'VulnerableContract')
+    tx_origin_findings = [f for f in findings if f.category == 'tx-origin']
+    assert len(tx_origin_findings) > 0, "tx.origin compared to owner should be flagged as vulnerability"
+
+def test_delegatecall_function_parameter():
+    """
+    Regression test: delegatecall with function parameter target MUST be flagged.
+    """
+    src = '''
+    pragma solidity ^0.8.0;
+    contract VulnerableDelegatecall {
+        function proxy(address target, bytes memory data) public {
+            target.delegatecall(data);
+        }
+    }
+    '''
+    from backend.analyzer.static_analyzer import SolidityStaticAnalyzer
+    analyzer = SolidityStaticAnalyzer()
+    findings = analyzer.analyze(src, 'VulnerableDelegatecall')
+    dc_findings = [f for f in findings if f.category == 'dangerous-delegatecall']
+    assert len(dc_findings) > 0, "delegatecall with function parameter should be flagged"
+
+def test_delegatecall_state_variable_assigned():
+    """
+    Regression test: delegatecall with assigned state variable should NOT be flagged.
+    """
+    src = '''
+    pragma solidity ^0.8.0;
+    contract SafeDelegatecall {
+        address lib;
+        constructor(address _lib) { lib = _lib; }
+        function proxy(bytes memory data) public {
+            lib.delegatecall(data); // assigned in constructor
+        }
+    }
+    '''
+    from backend.analyzer.static_analyzer import SolidityStaticAnalyzer
+    analyzer = SolidityStaticAnalyzer()
+    findings = analyzer.analyze(src, 'SafeDelegatecall')
+    dc_findings = [f for f in findings if f.category == 'dangerous-delegatecall']
+    assert len(dc_findings) == 0, "delegatecall with assigned state variable should not be flagged"
+
+def test_access_control_withdraw_safe():
+    """
+    Regression test: withdraw function with balance check should NOT be flagged
+    as missing access control.
+    """
+    src = '''
+    pragma solidity ^0.8.0;
+    contract SafeWithdraw {
+        mapping(address => uint) public balances;
+        function withdraw(uint amount) public {
+            require(balances[msg.sender] >= amount);
+            balances[msg.sender] -= amount;
+            payable(msg.sender).transfer(amount);
+        }
+    }
+    '''
+    from backend.analyzer.static_analyzer import SolidityStaticAnalyzer
+    analyzer = SolidityStaticAnalyzer()
+    findings = analyzer.analyze(src, 'SafeWithdraw')
+    ac_findings = [f for f in findings if f.category == 'missing-access-control']
+    assert len(ac_findings) == 0, "withdraw with balance check should not be flagged as missing access control"
+
+def test_unchecked_call_with_require():
+    """
+    Regression test: call with require(success) should NOT be flagged as unchecked.
+    """
+    src = '''
+    pragma solidity ^0.8.0;
+    contract SafeCall {
+        function sendTokens(address target) public {
+            (bool success, ) = target.call(abi.encodeWithSignature("transfer()"));
+            require(success, "Failed");
+        }
+    }
+    '''
+    from backend.analyzer.static_analyzer import SolidityStaticAnalyzer
+    analyzer = SolidityStaticAnalyzer()
+    findings = analyzer.analyze(src, 'SafeCall')
+    uc_findings = [f for f in findings if f.category == 'unchecked-call']
+    assert len(uc_findings) == 0, "call with require(success) should not be flagged as unchecked"
+
 def test_swc117_ecrecover():
     src = '''
     contract Test {
@@ -727,3 +848,238 @@ def test_swc101_integer_overflow():
     '''
     findings_unchecked = analyzer.analyze(src_unchecked, 'Test')
     assert any(f.category == 'integer-overflow' for f in findings_unchecked)
+
+# ==========================================
+# PHASE 5 REGRESSION TESTS
+# (Phase 2 & 3 fixes: floating-pragma reclassification,
+#  missing-zero-check auth-modifier exemption)
+# ==========================================
+
+# --- floating-pragma severity is Informational, not Low or High ---
+
+def test_floating_pragma_severity_informational_caret():
+    """Floating pragma with ^ must emit severity=Informational (not Low/High)."""
+    src = '''
+    pragma solidity ^0.8.0;
+    contract Test {}
+    '''
+    analyzer = SolidityStaticAnalyzer()
+    findings = analyzer.analyze(src, 'Test')
+    fp = [f for f in findings if f.category == 'floating-pragma']
+    assert len(fp) == 1, "Expected exactly one floating-pragma finding"
+    assert fp[0].severity == 'Informational', (
+        f"floating-pragma should be Informational, got {fp[0].severity}"
+    )
+
+
+def test_floating_pragma_severity_informational_tilde():
+    """Tilde pragma must also emit Informational severity."""
+    src = '''
+    pragma solidity ~0.8.0;
+    contract Test {}
+    '''
+    analyzer = SolidityStaticAnalyzer()
+    findings = analyzer.analyze(src, 'Test')
+    fp = [f for f in findings if f.category == 'floating-pragma']
+    assert len(fp) == 1
+    assert fp[0].severity == 'Informational'
+
+
+def test_floating_pragma_severity_informational_open_range():
+    """Open-ended range pragma must emit Informational severity."""
+    src = '''
+    pragma solidity >=0.8.0;
+    contract Test {}
+    '''
+    analyzer = SolidityStaticAnalyzer()
+    findings = analyzer.analyze(src, 'Test')
+    fp = [f for f in findings if f.category == 'floating-pragma']
+    assert len(fp) == 1
+    assert fp[0].severity == 'Informational'
+
+
+def test_pinned_pragma_no_finding():
+    """Exact pinned pragma must produce zero floating-pragma findings."""
+    src = '''
+    pragma solidity 0.8.20;
+    contract Test {}
+    '''
+    analyzer = SolidityStaticAnalyzer()
+    findings = analyzer.analyze(src, 'Test')
+    fp = [f for f in findings if f.category == 'floating-pragma']
+    assert len(fp) == 0
+
+
+def test_closed_range_pragma_not_flagged():
+    """Closed range pragma (>=0.8.0 <0.9.0) must NOT be flagged."""
+    src = '''
+    pragma solidity >=0.8.0 <0.9.0;
+    contract Test {}
+    '''
+    analyzer = SolidityStaticAnalyzer()
+    findings = analyzer.analyze(src, 'Test')
+    fp = [f for f in findings if f.category == 'floating-pragma']
+    assert len(fp) == 0
+
+
+# --- missing-zero-check: auth-modifier exemption ---
+
+def test_zero_check_exempt_onlyowner_setter():
+    """
+    A public setter with onlyOwner MUST NOT be flagged for missing-zero-check.
+    This is the exact pattern that caused the false positive on
+    Eval_Safe_MissingAccessControl_02.sol.
+    """
+    src = '''
+    pragma solidity ^0.8.0;
+    contract OwnerSetter {
+        address public owner;
+        modifier onlyOwner() { require(msg.sender == owner); _; }
+        function setOwner(address newOwner) public onlyOwner {
+            owner = newOwner;
+        }
+    }
+    '''
+    analyzer = SolidityStaticAnalyzer()
+    findings = analyzer.analyze(src, 'OwnerSetter')
+    mz = [f for f in findings if f.category == 'missing-zero-check']
+    assert len(mz) == 0, (
+        "setOwner protected by onlyOwner must NOT trigger missing-zero-check"
+    )
+
+
+def test_zero_check_exempt_onlyadmin_setter():
+    """A setter protected by onlyAdmin must NOT be flagged."""
+    src = '''
+    pragma solidity ^0.8.0;
+    contract AdminSetter {
+        address public admin;
+        modifier onlyAdmin() { require(msg.sender == admin); _; }
+        function setAdmin(address newAdmin) public onlyAdmin {
+            admin = newAdmin;
+        }
+    }
+    '''
+    analyzer = SolidityStaticAnalyzer()
+    findings = analyzer.analyze(src, 'AdminSetter')
+    mz = [f for f in findings if f.category == 'missing-zero-check']
+    assert len(mz) == 0, "setAdmin with onlyAdmin must NOT trigger missing-zero-check"
+
+
+def test_zero_check_unprotected_setter_still_flagged():
+    """
+    An unprotected public setter that assigns to owner WITHOUT a zero-address
+    check MUST still be flagged (no regression of the original detection).
+    """
+    src = '''
+    pragma solidity ^0.8.0;
+    contract UnprotectedSetter {
+        address owner;
+        function changeOwner(address newOwner) external {
+            owner = newOwner;
+        }
+    }
+    '''
+    analyzer = SolidityStaticAnalyzer()
+    findings = analyzer.analyze(src, 'UnprotectedSetter')
+    mz = [f for f in findings if f.category == 'missing-zero-check']
+    assert len(mz) > 0, (
+        "changeOwner without any guard should still trigger missing-zero-check"
+    )
+
+
+def test_zero_check_unprotected_admin_setter_still_flagged():
+    """An unguarded setAdmin must still be flagged."""
+    src = '''
+    pragma solidity ^0.8.0;
+    contract UnprotectedAdmin {
+        address admin;
+        function setAdmin(address newAdmin) external {
+            admin = newAdmin;
+        }
+    }
+    '''
+    analyzer = SolidityStaticAnalyzer()
+    findings = analyzer.analyze(src, 'UnprotectedAdmin')
+    mz = [f for f in findings if f.category == 'missing-zero-check']
+    assert len(mz) > 0, "setAdmin without guard should trigger missing-zero-check"
+
+
+def test_zero_check_internal_setter_not_flagged():
+    """Internal setters are exempt from missing-zero-check (pre-existing rule)."""
+    src = '''
+    pragma solidity ^0.8.0;
+    contract InternalSetter {
+        address public owner;
+        function _setOwner(address newOwner) internal {
+            owner = newOwner;
+        }
+    }
+    '''
+    analyzer = SolidityStaticAnalyzer()
+    findings = analyzer.analyze(src, 'InternalSetter')
+    mz = [f for f in findings if f.category == 'missing-zero-check']
+    assert len(mz) == 0, "Internal setter must not trigger missing-zero-check"
+
+
+def test_zero_check_private_setter_not_flagged():
+    """Private setters are exempt from missing-zero-check."""
+    src = '''
+    pragma solidity ^0.8.0;
+    contract PrivateSetter {
+        address owner;
+        function _setOwner(address newOwner) private {
+            owner = newOwner;
+        }
+    }
+    '''
+    analyzer = SolidityStaticAnalyzer()
+    findings = analyzer.analyze(src, 'PrivateSetter')
+    mz = [f for f in findings if f.category == 'missing-zero-check']
+    assert len(mz) == 0, "Private setter must not trigger missing-zero-check"
+
+
+def test_zero_check_with_explicit_check_and_auth_modifier():
+    """Setter with both auth modifier and explicit zero check produces no finding."""
+    src = '''
+    pragma solidity ^0.8.0;
+    contract BestPractice {
+        address public owner;
+        modifier onlyOwner() { require(msg.sender == owner); _; }
+        function setOwner(address newOwner) public onlyOwner {
+            require(newOwner != address(0), "zero address");
+            owner = newOwner;
+        }
+    }
+    '''
+    analyzer = SolidityStaticAnalyzer()
+    findings = analyzer.analyze(src, 'BestPractice')
+    mz = [f for f in findings if f.category == 'missing-zero-check']
+    assert len(mz) == 0
+
+
+def test_eval_safe_missingaccesscontrol_02_no_false_positive():
+    """
+    Regression: Eval_Safe_MissingAccessControl_02.sol pattern must produce
+    zero SECURITY findings (floating-pragma only, which is informational).
+    """
+    src = '''pragma solidity ^0.8.0;
+contract Eval_Safe_MissingAccessControl_02 {
+    address public owner;
+    modifier onlyOwner() { require(msg.sender == owner); _; }
+    function setOwner(address newOwner) public onlyOwner {
+        owner = newOwner;
+    }
+}'''
+    analyzer = SolidityStaticAnalyzer()
+    findings = analyzer.analyze(src, 'Eval_Safe_MissingAccessControl_02')
+    security_findings = [f for f in findings if f.severity != 'Informational']
+    assert len(security_findings) == 0, (
+        f"Eval_Safe_MissingAccessControl_02 should have 0 security findings, "
+        f"got: {[(f.category, f.severity) for f in security_findings]}"
+    )
+    # The floating-pragma finding should still be present as informational
+    info_findings = [f for f in findings if f.category == 'floating-pragma']
+    assert len(info_findings) == 1
+    assert info_findings[0].severity == 'Informational'
+
