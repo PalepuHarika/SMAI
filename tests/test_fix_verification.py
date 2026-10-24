@@ -144,7 +144,7 @@ contract PragmaVault {
         )
     assert response.status_code == 200
     api_finding = next(item for item in response.json()["findings"] if item["swc_id"] == finding.swc_id)
-    assert api_finding["fixed_code"] == fix["fixed_code"]
+    assert api_finding["fixed_code"] == report_finding.fixed_code
     assert api_finding["compiler_verification"] == "verified"
 
 

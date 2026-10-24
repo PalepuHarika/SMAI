@@ -13,7 +13,7 @@ CATEGORY_SEVERITY_MAP = {
     "timestamp-dependence": "Medium",
     "uninitialized-storage": "Medium",
     "missing-zero-check": "Low",
-    "floating-pragma": "Informational",
+    "floating-pragma": "Low",
     "ecrecover-validation": "High",
     "integer-overflow": "High",
 }
@@ -700,19 +700,6 @@ class SolidityStaticAnalyzer:
         if re.search(r'\b(internal|private)\b', header):
             return
 
-        # Functions protected by a recognized access-control modifier already
-        # gate assignment behind caller authentication.  A zero-address check is
-        # still a good practice, but the absence of one is not a reliable
-        # false-positive-free signal when combined with onlyOwner-style guards.
-        # We therefore skip the heuristic for such functions to avoid FPs on
-        # legitimate, access-controlled owner-transfer patterns.
-        AUTH_MODIFIERS = (
-            r'\bonlyOwner\b', r'\bonlyAdmin\b', r'\bauth\b', r'\brestricted\b',
-            r'\brequiresAuth\b', r'\bonlyRole\b', r'\bhasRole\b',
-        )
-        if any(re.search(pat, header, re.IGNORECASE) for pat in AUTH_MODIFIERS):
-            return
-
         addr_match = re.search(r'address(?:\s+payable)?\s+([a-zA-Z0-9_]+)', header)
         if addr_match:
             param = addr_match.group(1)
@@ -841,7 +828,7 @@ class SolidityStaticAnalyzer:
                         f'(e.g. pragma solidity 0.8.20;) for deterministic compilation.'
                     ),
                     snippet=clean,
-                    severity="Informational",
+                    severity=CATEGORY_SEVERITY_MAP.get("floating-pragma", "Low"),
                     swc_id=CATEGORY_SWC_MAP.get("floating-pragma", "SWC-103")
                 ))
                 continue
@@ -864,7 +851,7 @@ class SolidityStaticAnalyzer:
                         f'an exact version.'
                     ),
                     snippet=clean,
-                    severity="Informational",
+                    severity=CATEGORY_SEVERITY_MAP.get("floating-pragma", "Low"),
                     swc_id=CATEGORY_SWC_MAP.get("floating-pragma", "SWC-103")
                 ))
                 continue
