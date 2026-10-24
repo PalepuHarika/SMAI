@@ -848,3 +848,302 @@ def test_swc101_integer_overflow():
     '''
     findings_unchecked = analyzer.analyze(src_unchecked, 'Test')
     assert any(f.category == 'integer-overflow' for f in findings_unchecked)
+
+
+# ============================================================================
+# Phase 5 Regression Tests: Pragma Severity, Zero-Check, and Evaluation Rules
+# ============================================================================
+
+def test_floating_pragma_severity_informational():
+    """
+    Floating pragma must be classified as severity='Informational' (SWC-103),
+    treating flexible pragmas as compiler-hygiene advisories rather than
+    exploitable security vulnerabilities.
+    """
+    analyzer = SolidityStaticAnalyzer()
+
+    # Caret pragma
+    findings_caret = analyzer.analyze('pragma solidity ^0.8.0;\ncontract C {}', 'C')
+    fp_caret = [f for f in findings_caret if f.category == 'floating-pragma']
+    assert len(fp_caret) == 1
+    assert fp_caret[0].severity == 'Informational'
+    assert fp_caret[0].swc_id == 'SWC-103'
+
+    # Tilde pragma
+    findings_tilde = analyzer.analyze('pragma solidity ~0.8.0;\ncontract C {}', 'C')
+    fp_tilde = [f for f in findings_tilde if f.category == 'floating-pragma']
+    assert len(fp_tilde) == 1
+    assert fp_tilde[0].severity == 'Informational'
+
+    # Open range pragma
+    findings_open = analyzer.analyze('pragma solidity >=0.8.0;\ncontract C {}', 'C')
+    fp_open = [f for f in findings_open if f.category == 'floating-pragma']
+    assert len(fp_open) == 1
+    assert fp_open[0].severity == 'Informational'
+
+    # Pinned pragma: no finding
+    findings_pinned = analyzer.analyze('pragma solidity 0.8.20;\ncontract C {}', 'C')
+    assert not any(f.category == 'floating-pragma' for f in findings_pinned)
+
+    # Closed range: no finding
+    findings_closed = analyzer.analyze('pragma solidity >=0.8.0 <0.9.0;\ncontract C {}', 'C')
+    assert not any(f.category == 'floating-pragma' for f in findings_closed)
+
+
+def test_zero_check_legitimate_validation_patterns():
+    """
+    Legitimate zero-address validation patterns (require !=, if == revert,
+    constants, custom modifiers) must NOT produce missing-zero-check findings.
+    """
+    analyzer = SolidityStaticAnalyzer()
+
+    # Standard require != address(0)
+    src_std = '''
+    pragma solidity 0.8.20;
+    contract SafeOwner {
+        address public owner;
+        function setOwner(address newOwner) external {
+            require(newOwner != address(0), "zero address");
+            owner = newOwner;
+        }
+    }
+    '''
+    findings = analyzer.analyze(src_std, 'SafeOwner')
+    assert not any(f.category == 'missing-zero-check' for f in findings)
+
+    # Inverted require address(0) != param
+    src_inv = '''
+    pragma solidity 0.8.20;
+    contract SafeAdmin {
+        address public admin;
+        function setAdmin(address newAdmin) external {
+            require(address(0) != newAdmin);
+            admin = newAdmin;
+        }
+    }
+    '''
+    findings = analyzer.analyze(src_inv, 'SafeAdmin')
+    assert not any(f.category == 'missing-zero-check' for f in findings)
+
+    # Constant ZERO_ADDRESS
+    src_const = '''
+    pragma solidity 0.8.20;
+    contract SafeManager {
+        address constant ZERO_ADDR = address(0);
+        address public manager;
+        function setManager(address newManager) external {
+            require(newManager != ZERO_ADDR, "invalid manager");
+            manager = newManager;
+        }
+    }
+    '''
+    findings = analyzer.analyze(src_const, 'SafeManager')
+    assert not any(f.category == 'missing-zero-check' for f in findings)
+
+    # if (param == address(0)) revert
+    src_if_revert = '''
+    pragma solidity 0.8.20;
+    contract SafeController {
+        address public controller;
+        error ZeroAddress();
+        function setController(address newController) external {
+            if (newController == address(0)) revert ZeroAddress();
+            controller = newController;
+        }
+    }
+    '''
+    findings = analyzer.analyze(src_if_revert, 'SafeController')
+    assert not any(f.category == 'missing-zero-check' for f in findings)
+
+    # Modifier notZero(param)
+    src_mod = '''
+    pragma solidity 0.8.20;
+    contract SafeAuthority {
+        address public authority;
+        modifier notZero(address a) { require(a != address(0)); _; }
+        function setAuthority(address newAuth) external notZero(newAuth) {
+            authority = newAuth;
+        }
+    }
+    '''
+    findings = analyzer.analyze(src_mod, 'SafeAuthority')
+    assert not any(f.category == 'missing-zero-check' for f in findings)
+
+
+def test_zero_check_setter_patterns_and_access_control():
+    """
+    Missing zero-address checks must be detected regardless of access control:
+    - Unprotected setter without zero check MUST be flagged.
+    - Owner-only setter without zero check MUST be flagged (onlyOwner does NOT make setter safe).
+    - Owner-only setter with zero check MUST NOT be flagged.
+    """
+    analyzer = SolidityStaticAnalyzer()
+
+    # Unprotected setter without zero check
+    src_unprotected = '''
+    pragma solidity 0.8.20;
+    contract UnprotectedSetter {
+        address public owner;
+        function setOwner(address newOwner) external {
+            owner = newOwner;
+        }
+    }
+    '''
+    f_unprot = analyzer.analyze(src_unprotected, 'UnprotectedSetter')
+    assert any(f.category == 'missing-zero-check' for f in f_unprot)
+
+    # Owner-only setter without zero check (genuine zero-address risk)
+    src_owner_only_no_check = '''
+    pragma solidity 0.8.20;
+    contract OwnerOnlyNoCheck {
+        address public owner;
+        modifier onlyOwner() { require(msg.sender == owner); _; }
+        function setOwner(address newOwner) external onlyOwner {
+            owner = newOwner;
+        }
+    }
+    '''
+    f_owner_no_check = analyzer.analyze(src_owner_only_no_check, 'OwnerOnlyNoCheck')
+    assert any(f.category == 'missing-zero-check' for f in f_owner_no_check), (
+        "onlyOwner does not prevent zero-address assignment; missing-zero-check must be flagged"
+    )
+
+    # Owner-only setter WITH zero check
+    src_owner_with_check = '''
+    pragma solidity 0.8.20;
+    contract OwnerOnlyWithCheck {
+        address public owner;
+        modifier onlyOwner() { require(msg.sender == owner); _; }
+        function setOwner(address newOwner) external onlyOwner {
+            require(newOwner != address(0), "zero");
+            owner = newOwner;
+        }
+    }
+    '''
+    f_owner_with_check = analyzer.analyze(src_owner_with_check, 'OwnerOnlyWithCheck')
+    assert not any(f.category == 'missing-zero-check' for f in f_owner_with_check)
+
+
+def test_zero_check_internal_and_reachable_paths():
+    """
+    Internal/private setters:
+    - If called from an external/public function, the execution path is reachable and must be flagged if unvalidated.
+    - If uncalled by any external/public function, it is not externally reachable.
+    """
+    analyzer = SolidityStaticAnalyzer()
+
+    # Reachable internal setter
+    src_reachable = '''
+    pragma solidity 0.8.20;
+    contract ReachableInternal {
+        address public owner;
+        function _setOwner(address newOwner) internal {
+            owner = newOwner;
+        }
+        function setOwner(address newOwner) external {
+            _setOwner(newOwner);
+        }
+    }
+    '''
+    f_reach = analyzer.analyze(src_reachable, 'ReachableInternal')
+    assert any(f.category == 'missing-zero-check' for f in f_reach), (
+        "Reachable internal setter without zero check should be flagged"
+    )
+
+    # Unreachable internal setter (dead code / private helper never called externally)
+    src_unreachable = '''
+    pragma solidity 0.8.20;
+    contract UnreachableInternal {
+        address public owner;
+        function _setOwner(address newOwner) internal {
+            owner = newOwner;
+        }
+        function ping() external pure returns (uint) {
+            return 1;
+        }
+    }
+    '''
+    f_unreach = analyzer.analyze(src_unreachable, 'UnreachableInternal')
+    assert not any(f.category == 'missing-zero-check' for f in f_unreach)
+
+
+def test_zero_check_unrelated_address_parameters():
+    """
+    Address parameters that do NOT flow into privileged role assignments
+    must NOT trigger missing-zero-check.
+    """
+    analyzer = SolidityStaticAnalyzer()
+
+    src = '''
+    pragma solidity 0.8.20;
+    contract TokenRouter {
+        mapping(address => uint256) public balances;
+        function transferFrom(address sender, address recipient, uint256 amount) external {
+            balances[sender] -= amount;
+            balances[recipient] += amount;
+        }
+        function checkUser(address user) external view returns (bool) {
+            return balances[user] > 0;
+        }
+    }
+    '''
+    findings = analyzer.analyze(src, 'TokenRouter')
+    assert not any(f.category == 'missing-zero-check' for f in findings)
+
+
+def test_eval_safe_missingaccesscontrol_02_analysis():
+    """
+    Eval_Safe_MissingAccessControl_02.sol pattern:
+    - Has onlyOwner -> 0 missing-access-control findings (correctly safe).
+    - Lacks zero-address check -> genuine missing-zero-check finding (SWC-136, Low).
+      This finding is real and shown to users in reports/API. It does NOT count
+      as a benchmark security FP because missing-zero-check is outside the
+      declared 8-category benchmark scope (BENCHMARK_OUT_OF_SCOPE in evaluate_accuracy.py).
+    - Uses floating pragma -> 1 floating-pragma finding with severity Informational.
+    """
+    src = '''pragma solidity ^0.8.0;
+contract Eval_Safe_MissingAccessControl_02 {
+    address public owner;
+    modifier onlyOwner() { require(msg.sender == owner); _; }
+    function setOwner(address newOwner) public onlyOwner {
+        owner = newOwner;
+    }
+}'''
+    analyzer = SolidityStaticAnalyzer()
+    findings = analyzer.analyze(src, 'Eval_Safe_MissingAccessControl_02')
+
+    # Access control is verified safe
+    assert not any(f.category == 'missing-access-control' for f in findings)
+
+    # Zero check correctly flags the unvalidated assignment
+    zero_findings = [f for f in findings if f.category == 'missing-zero-check']
+    assert len(zero_findings) == 1
+    assert zero_findings[0].severity == 'Low'
+
+    # Floating pragma is present but Informational
+    pragma_findings = [f for f in findings if f.category == 'floating-pragma']
+    assert len(pragma_findings) == 1
+    assert pragma_findings[0].severity == 'Informational'
+
+
+def test_held_out_ground_truth_label_integrity():
+    """Verify that all 140 held-out contracts exist and have valid label schemas."""
+    import json
+    from pathlib import Path
+
+    gt_file = Path('datasets/held_out/ground_truth.json')
+    assert gt_file.exists(), "ground_truth.json must exist"
+
+    labels = json.loads(gt_file.read_text(encoding='utf-8'))
+    contracts = list(Path('datasets/held_out').glob('*.sol'))
+
+    assert len(contracts) == 140, f"Expected 140 contracts, found {len(contracts)}"
+    assert len(labels) == 140, f"Expected 140 labeled entries, found {len(labels)}"
+
+    for c in contracts:
+        assert c.name in labels, f"Missing label for contract {c.name}"
+        label = labels[c.name]
+        assert 'is_vulnerable' in label, f"Missing is_vulnerable field in {c.name}"
+        assert isinstance(label['is_vulnerable'], bool)
+        assert 'expected_vulnerabilities' in label
+        assert isinstance(label['expected_vulnerabilities'], list)
